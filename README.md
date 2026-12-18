@@ -21,9 +21,12 @@ python part_a_clean.py            # data/clean/*.csv and the Part A reports in o
 python build_db.py                # data/care.db, outputs/db_counts.csv, outputs/constraint_tests.csv
 python run_queries.py             # outputs/sql_q01_filter.csv ... outputs/sql_q09_features.csv
 python part_b_reconcile.py        # reconciliation, engine timings, outputs/subscriber_features.csv
+
+python part_c_stats.py            # descriptives, outliers, sampling, CLT, tests, intervals, error rates
+pytest -q tests/test_charts.py > outputs/pytest_charts.txt
 ```
 
-<!-- Parts C to E: commands are added here as each part is finished. -->
+<!-- Parts D and E: commands are added here as each part is finished. -->
 
 No key is needed. `part_a_ingest.py` reads `CARE_API_TOKEN` from the environment and falls back to the public
 `demo-key` of the offline stand-in; a `.env` file, if you create one, is ignored by git.
@@ -40,6 +43,8 @@ No key is needed. `part_a_ingest.py` reads `CARE_API_TOKEN` from the environment
 | `schema.sql`, `build_db.py` | Five constrained SQLite tables, the load, and the constraint tests |
 | `queries.sql` | The nine named queries q01–q09 (run by `run_queries.py`) |
 | `part_b_reconcile.py` | SQLite answers recomputed in pandas and DuckDB; engine timings |
+| `part_c_stats.py` | Descriptives, outliers, sampling, CLT, five hypothesis tests, intervals, error rates |
+| `charts.py`, `tests/test_charts.py`, `pytest.ini` | Three chart functions (never saved to a file) and their tests |
 | `outputs/` | Every measured report |
 
 ## Part A — Ingest, validate and clean
@@ -90,4 +95,50 @@ de-duplication step.
 - `fk_unknown_subscriber`: a ticket for S9999, who does not exist; without it, ticket counts per subscriber would
   include orphan tickets that no subscriber's features can use, and city-level service statistics would be inflated.
 
-<!-- Parts C to E, the trade-off ledger and the decision memo are added as each part is finished. -->
+## Part C — Statistical evidence
+
+All figures are on the 3,492 closed tickets unless stated (`outputs/descriptives.csv`, `outputs/hypothesis_tests.csv`).
+
+**C-1. The five hypothesis tests** (α = 0.05).
+- **T1, one-sample t.** H0: mean resolution time = 24 hours; H1: it is not 24. One sample compared with a fixed
+  target, so a one-sample test. t = 7.30, df 3,491, p < 0.001: reject H0. *Tickets take longer than the 24-hour
+  promise on average (26.07 hours).*
+- **T2, two-sample t.** H0: weekday and weekend tickets have the same mean resolution time; H1: they differ. Two
+  independent groups of different tickets, so an independent two-sample test, not a paired one. t = −1.34, df 3,490,
+  p = 0.18: fail to reject H0. *We found no evidence that weekend tickets are handled faster or slower.*
+- **T3, paired t.** H0: the mean of hours_before − hours_after across the 30 agents is 0; H1: it is not 0. The same
+  agent is measured twice, so the two columns are paired, not independent. t = 4.82, df 29, p < 0.001: reject H0.
+  *Agents resolve tickets faster than before; the change is real, not noise.*
+- **T4, one-way ANOVA.** H0: the four metro cities have the same mean resolution time; H1: at least one differs.
+  More than two groups, so ANOVA rather than several t-tests (which would inflate the false-alarm rate).
+  F = 12.38, df 3 between groups, p < 1e-6: reject H0. *Cities do not get the same service; Hyderabad is slowest
+  (`outputs/confidence_intervals.csv`).*
+- **T5, chi-square test of independence.** H0: the channel mix (app, call, store) is the same in the four metro
+  cities; H1: it depends on the city. Both variables are categories, so we test a count table, not a mean.
+  χ² = 42.39, df 6, p < 1e-5: reject H0. *Customers in different cities contact us through different channels.*
+
+**C-2. Trade-off: error rates and sample size** (`outputs/error_rates.csv`, 2,000 simulated studies each).
+The measured Type I error rate (rejecting a true mean of 24) is 0.0685 with 40 tickets per study and 0.0555 with
+160, both close to the nominal 0.05; the small excess at 40 comes from the skewed hours, which the t-test handles
+less well on small samples. When the true mean is 28 hours, the power is 0.26 with 40 tickets and 0.8915 with 160:
+a 40-ticket study misses a real 4-hour slippage about three times out of four. Moving from 40 to 160 tickets costs
+120 extra tickets to review per study (four times the effort) and buys more than three times the power, so I would
+pay it for any check that triggers action.
+
+**C-3. The three charts** (`charts.py`, tested in `tests/test_charts.py`).
+- `chart_city_bar` — audience: the care operations manager. Message: Hyderabad is slowest at 30.1 hours on average,
+  against 23.5 in Bengaluru. Bars starting at 0 compare four category means honestly, with no legend needed.
+- `chart_resolution_hist` — audience: the analytics team and whoever sets the service promise. Message: resolution
+  time is right-skewed, median 21.9 hours, mean 26.1, longest 194. A histogram shows the shape of one numeric
+  variable, which is exactly why the mean and median differ.
+- `chart_corr_heatmap` — audience: the data scientists building Part D. Message: retention_offer_declined correlates
+  most with churn (r = 0.82), a warning sign of leakage. A heatmap shows every pairwise correlation at once.
+
+**C-4. Trade-off: which outlier rule sends tickets to manual review** (`outputs/outliers.csv`).
+I would use the IQR rule at 1.5 (values above Q3 + 1.5 × IQR = 32.9 + 1.5 × 18.0 = 59.9 hours), which sends 160
+tickets for review. The z-score rule at 3 flags 64 tickets, but it assumes a roughly normal shape and the hours are
+skewed (skew 2.06), so it is not the right yardstick here. A stricter IQR rule at 3.0 sends only 34 tickets and would
+miss 126 of the slow ones; a looser rule at 1.0 sends 254, adding 94 reviews of tickets that are slow but not
+extreme. The 1.5 rule is the middle ground: a workload a team can clear while still catching the real outliers.
+
+<!-- Parts D and E, the trade-off ledger and the decision memo are added as each part is finished. -->
