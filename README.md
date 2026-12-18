@@ -24,9 +24,11 @@ python part_b_reconcile.py        # reconciliation, engine timings, outputs/subs
 
 python part_c_stats.py            # descriptives, outliers, sampling, CLT, tests, intervals, error rates
 pytest -q tests/test_charts.py > outputs/pytest_charts.txt
+
+python part_d_model.py            # split, leakage, 16 models, imbalance, threshold, coefficients, churn scores
 ```
 
-<!-- Parts D and E: commands are added here as each part is finished. -->
+<!-- Part E: commands are added here as each part is finished. -->
 
 No key is needed. `part_a_ingest.py` reads `CARE_API_TOKEN` from the environment and falls back to the public
 `demo-key` of the offline stand-in; a `.env` file, if you create one, is ignored by git.
@@ -45,6 +47,7 @@ No key is needed. `part_a_ingest.py` reads `CARE_API_TOKEN` from the environment
 | `part_b_reconcile.py` | SQLite answers recomputed in pandas and DuckDB; engine timings |
 | `part_c_stats.py` | Descriptives, outliers, sampling, CLT, five hypothesis tests, intervals, error rates |
 | `charts.py`, `tests/test_charts.py`, `pytest.ini` | Three chart functions (never saved to a file) and their tests |
+| `part_d_model.py` | Churn model: leakage check, 16-model comparison, imbalance, threshold by money, scores |
 | `outputs/` | Every measured report |
 
 ## Part A — Ingest, validate and clean
@@ -141,4 +144,58 @@ skewed (skew 2.06), so it is not the right yardstick here. A stricter IQR rule a
 miss 126 of the slow ones; a looser rule at 1.0 sends 254, adding 94 reviews of tickets that are slow but not
 extreme. The 1.5 rule is the middle ground: a workload a team can clear while still catching the real outliers.
 
-<!-- Parts D and E, the trade-off ledger and the decision memo are added as each part is finished. -->
+## Part D — Churn model, leakage and outreach threshold
+
+Trained on `outputs/subscriber_features.csv` (2,388 subscribers, 331 churned); 1,910 training and 478 test rows
+(`outputs/split_and_baseline.json`). A lazy model that predicts "never churns" is 86.19% accurate with 0 recall,
+which is why accuracy alone is never the yardstick below.
+
+**D-1. The leaks** (`outputs/leakage_scan.csv`, `outputs/leakage_model_comparison.csv`).
+`cancellation_reason` (single-feature AUC 1.000) and `retention_offer_declined` (0.923) are leaks. Both are written
+during the cancellation process: a reason exists only because the subscriber has already asked to leave, and the
+retention offer is made, and declined, in that same call. At the moment we want to predict churn, before the
+subscriber calls, neither value exists yet. With them the logistic regression scores a test AUC of 1.000 against
+0.860 without, and one coefficient (3.64) dwarfs the median of the others (0.17), more than 20 times larger: the
+model has learnt to read the answer, not to predict it. In production, the check that catches the next such column
+is this same single-feature AUC scan run on every new candidate, flagging anything at 0.90 or above, together with
+the question "on what date is this field filled in, and is that before the prediction date?".
+
+**D-2. Trade-off: which model to ship** (`outputs/model_comparison.csv`, 5-fold CV on the training rows).
+I would ship the logistic regression (`lr`): it has the highest cross-validated AUC, 0.878 (two-standard-deviation
+range 0.823 to 0.934), the highest F1 (0.545), and its train accuracy (0.902) is almost equal to its CV accuracy
+(0.898), so it is not overfitting. I rejected the unlimited decision tree (`dt_entropy`): train accuracy 1.000
+against 0.842 cross-validated and an AUC of only 0.671, a textbook case of memorising the training rows. I also
+rejected the 100-tree random forest (`rf_100`): it too fits the training rows almost perfectly (0.9999), yet its CV
+AUC is lower (0.851) and it takes about 0.17 s per fit against 0.007 s for `lr` (about 23 times slower). Gradient boosting at learning rate
+0.1 comes close (0.870, range 0.824 to 0.916) and the ranges overlap, so `lr` is not proven better; I prefer it
+because its coefficients can be explained to the care team. The cost of the pick: it assumes each feature adds to
+the risk on its own, so it can miss interactions (for example, high charges mattering only on a short contract)
+that a tree ensemble could learn.
+
+**D-3. Trade-off: handling the imbalance** (`outputs/imbalance_comparison.csv`, 478 test rows, cut-off 0.5).
+With no correction the model is 0.885 accurate but finds only 0.348 of churners (recall). Balanced class weights
+raise recall to 0.758 while accuracy falls to 0.791 and precision from 0.657 to 0.373; SMOTE gives almost the same
+(recall 0.742, precision 0.374). For a retention call list I would ship class_weight="balanced": it catches more
+than twice as many leavers, gives the same result as SMOTE without creating synthetic rows, and adds nothing to
+the pipeline. The cost is wasted calls: at precision 0.373, about 63 of every 100 subscribers called were not going
+to leave, so the team spends INR 500 on each of them. (In practice the threshold in D-4 tunes this balance
+directly in rupees.)
+
+**D-4. Trade-off: the threshold, in rupees** (`outputs/threshold_table.csv`, `outputs/chosen_threshold.json`).
+On the 478 test subscribers the net value peaks at threshold 0.30, INR 27,160 (37 churners reached, 33 calls
+wasted). The F1-optimal threshold, 0.25, earns INR 26,700, so choosing by F1 instead of money loses INR 460 on this
+test set, even though both have almost the same F1 (0.544). If the contact cost doubled to INR 1,000
+(`outputs/threshold_table_cost_1000.csv`), 0.30 would lose INR 7,840 and the best threshold moves to 0.70, the top
+of the tested grid, at INR 8,880; because the grid stops at 0.70, the true optimum may be even higher, and the team
+would call far fewer, higher-risk subscribers.
+
+**D-5. Reading the coefficients** (`outputs/lr_coefficients.csv`, on standardised features).
+Action 1: usage_change_pct has the largest coefficient, −0.94, so a falling month-on-month data use is the
+strongest warning sign; trigger an outreach call automatically when a subscriber's usage drops sharply.
+Action 2: monthly_charges_inr is +0.90 and autopay −0.41, so high bills push people out and autopay keeps them;
+offer high-bill subscribers a right-sized plan and an incentive to switch to autopay. What the coefficients do not
+prove is cause: they describe association in this data, and features move together (contract length and tenure,
+tickets and support calls), so moving one subscriber onto autopay is not guaranteed to lower their risk by the
+amount the coefficient suggests; that needs an experiment.
+
+<!-- Part E, the trade-off ledger and the decision memo are added as each part is finished. -->
